@@ -1,0 +1,599 @@
+
+import cv2
+import numpy as np
+import json
+import os
+import time
+import datetime
+
+from pypylon import pylon
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+EXPOSURE_TIME = 150       # Exposure time in microseconds
+EXPOSURE_STEP = 50        # Exposure adjustment step
+DISPLAY_WIDTH = 1200      # Display width (does not affect image processing)
+
+BURST_DURATION = 3.0      # Burst recording duration in seconds
+
+IMAGE_FOLDER = "images/calibration"
+BURST_FOLDER = "images/bursts"
+
+CALIBRATION_FILE = "camera_calibration.json"
+
+
+# ============================================================
+# GLOBAL VARIABLES
+# ============================================================
+
+camera = None
+converter = None
+
+current_frame = None
+frozen_frame = None
+
+is_frozen = False
+is_recording = False
+
+recording_start = 0
+recording_folder = None
+recorded_frames = 0
+
+points = []
+
+pixels_per_mm = None
+camera_model = "Unknown"
+
+display_size = None
+scale_x = 1.0
+scale_y = 1.0
+
+
+# ============================================================
+# CAMERA INITIALIZATION
+# ============================================================
+
+def initialize_camera():
+
+    global camera
+    global converter
+    global camera_model
+
+    tl_factory = pylon.TlFactory.GetInstance()
+    devices = tl_factory.EnumerateDevices()
+
+    if len(devices) == 0:
+        raise RuntimeError("No Basler camera found.")
+
+    camera = pylon.InstantCamera(
+        tl_factory.CreateDevice(devices[0])
+    )
+
+    camera.Open()
+
+    camera_model = camera.GetDeviceInfo().GetModelName()
+
+    print("\nCamera connected!")
+    print("Model:", camera_model)
+    print("Serial:", camera.GetDeviceInfo().GetSerialNumber())
+
+    # Disable automatic exposure if available
+    if hasattr(camera, "ExposureAuto"):
+        camera.ExposureAuto.SetValue("Off")
+
+    # Disable automatic gain if available
+    if hasattr(camera, "GainAuto"):
+        camera.GainAuto.SetValue("Off")
+
+    # Set exposure
+    max_exposure = camera.ExposureTime.GetMax()
+    min_exposure = camera.ExposureTime.GetMin()
+
+    exposure = max(min(EXPOSURE_TIME, max_exposure), min_exposure)
+
+    camera.ExposureTime.SetValue(exposure)
+
+    print("Resolution:", camera.Width.GetValue(), "x", camera.Height.GetValue())
+    print("Exposure:", camera.ExposureTime.GetValue(), "us")
+
+    # Image converter
+    converter = pylon.ImageFormatConverter()
+    converter.OutputPixelFormat = pylon.PixelType_BGR8packed
+    converter.OutputBitAlignment = pylon.OutputBitAlignment_MsbAligned
+
+    # Start continuous acquisition
+    camera.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
+
+
+# ============================================================
+# IMAGE ACQUISITION
+# ============================================================
+
+def acquire_image():
+
+    if not camera.IsGrabbing():
+        return None
+
+    grab_result = camera.RetrieveResult(
+        5000,
+        pylon.TimeoutHandling_ThrowException
+    )
+
+    try:
+        if grab_result.GrabSucceeded():
+
+            image = converter.Convert(grab_result)
+            frame = image.GetArray()
+
+            return frame.copy()
+
+        return None
+
+    finally:
+        grab_result.Release()
+
+
+# ============================================================
+# BURST RECORDING
+# ============================================================
+
+def start_burst():
+
+    global is_recording
+    global recording_start
+    global recording_folder
+    global recorded_frames
+
+    if is_recording:
+        print("A recording is already in progress.")
+        return
+
+    timestamp = datetime.datetime.now().strftime(
+        "%Y%m%d_%H%M%S"
+    )
+
+    recording_folder = os.path.join(
+        BURST_FOLDER,
+        timestamp
+    )
+
+    os.makedirs(recording_folder, exist_ok=True)
+
+    recording_start = time.perf_counter()
+    recorded_frames = 0
+    is_recording = True
+
+    print("\nBurst recording started!")
+    print("Duration:", BURST_DURATION, "seconds")
+    print("Folder:", recording_folder)
+
+
+def record_frame(frame):
+
+    global is_recording
+    global recorded_frames
+
+    if not is_recording:
+        return
+
+    elapsed = time.perf_counter() - recording_start
+
+    if elapsed >= BURST_DURATION:
+
+        is_recording = False
+
+        print("\nBurst recording completed!")
+        print("Total images saved:", recorded_frames)
+        print("Folder:", recording_folder)
+
+        return
+
+    filename = os.path.join(
+        recording_folder,
+        f"frame_{recorded_frames:05d}.png"
+    )
+
+    success = cv2.imwrite(filename, frame)
+
+    if success:
+        recorded_frames += 1
+
+
+# ============================================================
+# MANUAL IMAGE SAVING
+# ============================================================
+
+def save_image():
+
+    global current_frame
+    global frozen_frame
+
+    frame = frozen_frame if is_frozen else current_frame
+
+    if frame is None:
+        print("No image available.")
+        return
+
+    os.makedirs(IMAGE_FOLDER, exist_ok=True)
+
+    timestamp = datetime.datetime.now().strftime(
+        "%Y%m%d_%H%M%S_%f"
+    )
+
+    filename = os.path.join(
+        IMAGE_FOLDER,
+        f"image_{timestamp}.png"
+    )
+
+    cv2.imwrite(filename, frame)
+
+    print("Image saved:", filename)
+
+
+# ============================================================
+# CALIBRATION
+# ============================================================
+
+def calibrate():
+
+    global pixels_per_mm
+
+    if not is_frozen:
+        print("Freeze an image first using SPACE.")
+        return
+
+    if len(points) != 2:
+        print("Select exactly two points first.")
+        return
+
+    pixel_distance = np.linalg.norm(
+        np.array(points[0]) - np.array(points[1])
+    )
+
+    if pixel_distance <= 0:
+        print("Invalid calibration distance.")
+        return
+
+    print("\n========== CALIBRATION ==========")
+
+    print("Pixel distance:", round(pixel_distance, 2))
+
+    try:
+        real_distance = float(
+            input("Enter real distance in mm: ")
+        )
+
+        if real_distance <= 0:
+            print("Distance must be positive.")
+            return
+
+    except ValueError:
+        print("Invalid value.")
+        return
+
+    pixels_per_mm = pixel_distance / real_distance
+
+    calibration_data = {
+        "pixels_per_mm": pixels_per_mm,
+        "pixel_distance": pixel_distance,
+        "reference_distance_mm": real_distance,
+        "camera_model": camera_model,
+        "date": datetime.datetime.now().isoformat()
+    }
+
+    with open(CALIBRATION_FILE, "w") as file:
+        json.dump(calibration_data, file, indent=4)
+
+    print("\nCalibration completed!")
+    print("Scale:", round(pixels_per_mm, 3), "px/mm")
+    print("Saved to:", CALIBRATION_FILE)
+
+
+# ============================================================
+# MOUSE CALLBACK
+# ============================================================
+
+def mouse_callback(event, x, y, flags, param):
+
+    global points
+
+    if event != cv2.EVENT_LBUTTONDOWN:
+        return
+
+    if not is_frozen:
+        return
+
+    if len(points) >= 2:
+        return
+
+    original_x = int(x / scale_x)
+    original_y = int(y / scale_y)
+
+    frame_height, frame_width = frozen_frame.shape[:2]
+
+    original_x = max(0, min(original_x, frame_width - 1))
+    original_y = max(0, min(original_y, frame_height - 1))
+
+    points.append((original_x, original_y))
+
+    print("Point selected:", original_x, original_y)
+
+
+# ============================================================
+# DISPLAY
+# ============================================================
+
+def display_image(frame):
+
+    global display_size
+    global scale_x
+    global scale_y
+
+    height, width = frame.shape[:2]
+
+    display_height = int(
+        height * DISPLAY_WIDTH / width
+    )
+
+    display = cv2.resize(
+        frame,
+        (DISPLAY_WIDTH, display_height),
+        interpolation=cv2.INTER_AREA
+    )
+
+    display_size = (DISPLAY_WIDTH, display_height)
+
+    scale_x = DISPLAY_WIDTH / width
+    scale_y = display_height / height
+
+    # Draw calibration points
+    for point in points:
+
+        x = int(point[0] * scale_x)
+        y = int(point[1] * scale_y)
+
+        cv2.circle(
+            display,
+            (x, y),
+            6,
+            (0, 0, 255),
+            -1
+        )
+
+    # Draw line between points
+    if len(points) == 2:
+
+        p1 = (
+            int(points[0][0] * scale_x),
+            int(points[0][1] * scale_y)
+        )
+
+        p2 = (
+            int(points[1][0] * scale_x),
+            int(points[1][1] * scale_y)
+        )
+
+        cv2.line(
+            display,
+            p1,
+            p2,
+            (0, 255, 0),
+            2
+        )
+
+    # Status
+    status = "FROZEN" if is_frozen else "LIVE"
+
+    cv2.putText(
+        display,
+        status,
+        (20, 35),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (0, 255, 0) if not is_frozen else (0, 165, 255),
+        2
+    )
+
+    # Exposure
+    exposure = camera.ExposureTime.GetValue()
+
+    cv2.putText(
+        display,
+        f"Exposure: {exposure:.0f} us",
+        (20, 65),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (255, 255, 255),
+        2
+    )
+
+    # Calibration scale
+    if pixels_per_mm is not None:
+
+        cv2.putText(
+            display,
+            f"Scale: {pixels_per_mm:.3f} px/mm",
+            (20, 95),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 255, 0),
+            2
+        )
+
+    # Burst recording indicator
+    if is_recording:
+
+        elapsed = time.perf_counter() - recording_start
+
+        remaining = max(0, BURST_DURATION - elapsed)
+
+        cv2.putText(
+            display,
+            f"RECORDING: {remaining:.1f}s",
+            (20, 125),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 0, 255),
+            2
+        )
+
+    return display
+
+
+# ============================================================
+# EXPOSURE CONTROL
+# ============================================================
+
+def change_exposure(delta):
+
+    current = camera.ExposureTime.GetValue()
+
+    minimum = camera.ExposureTime.GetMin()
+    maximum = camera.ExposureTime.GetMax()
+
+    new_exposure = max(
+        minimum,
+        min(current + delta, maximum)
+    )
+
+    camera.ExposureTime.SetValue(new_exposure)
+
+    print("Exposure:", camera.ExposureTime.GetValue(), "us")
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+
+    global current_frame
+    global frozen_frame
+    global is_frozen
+
+    initialize_camera()
+
+    os.makedirs(IMAGE_FOLDER, exist_ok=True)
+    os.makedirs(BURST_FOLDER, exist_ok=True)
+
+    window_name = "Basler Camera - Calibration"
+
+    cv2.namedWindow(window_name)
+    cv2.setMouseCallback(window_name, mouse_callback)
+
+    print("\n========== CAMERA CONTROLS ==========")
+    print("SPACE : Freeze / Resume")
+    print("B     : Record next 3 seconds")
+    print("S     : Save current image")
+    print("C     : Calibrate")
+    print("R     : Reset calibration points")
+    print("+/-   : Adjust exposure")
+    print("Q     : Quit")
+    print("=====================================\n")
+
+    try:
+
+        while True:
+
+            # Acquire new image unless frozen
+            if not is_frozen:
+
+                frame = acquire_image()
+
+                if frame is not None:
+                    current_frame = frame
+
+            # Record every acquired frame
+            if not is_frozen and current_frame is not None:
+                record_frame(current_frame)
+
+            # Select displayed image
+            if is_frozen:
+
+                frame_to_display = frozen_frame
+
+            else:
+
+                frame_to_display = current_frame
+
+            if frame_to_display is None:
+                continue
+
+            display = display_image(frame_to_display)
+
+            cv2.imshow(window_name, display)
+
+            key = cv2.waitKey(1) & 0xFF
+
+            # Freeze / Resume
+            if key == ord(' '):
+
+                if not is_frozen:
+
+                    frozen_frame = current_frame.copy()
+                    is_frozen = True
+
+                    print("Image frozen.")
+
+                else:
+
+                    is_frozen = False
+                    frozen_frame = None
+
+                    print("Live acquisition resumed.")
+
+            # Burst recording
+            elif key == ord('b'):
+
+                start_burst()
+
+            # Save image
+            elif key == ord('s'):
+
+                save_image()
+
+            # Calibration
+            elif key == ord('c'):
+
+                calibrate()
+
+            # Reset points
+            elif key == ord('r'):
+
+                points.clear()
+                print("Calibration points reset.")
+
+            # Increase exposure
+            elif key in [ord('+'), ord('=')]:
+
+                change_exposure(EXPOSURE_STEP)
+
+            # Decrease exposure
+            elif key in [ord('-'), ord('_')]:
+
+                change_exposure(-EXPOSURE_STEP)
+
+            # Quit
+            elif key == ord('q'):
+
+                break
+
+    finally:
+
+        if camera is not None:
+
+            if camera.IsGrabbing():
+                camera.StopGrabbing()
+
+            camera.Close()
+
+        cv2.destroyAllWindows()
+
+        print("\nCamera closed.")
+
+
+if __name__ == "__main__":
+    main()

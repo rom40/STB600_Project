@@ -1,0 +1,228 @@
+
+import time
+from pypylon import pylon
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+EXPOSURE_TIME = 150       # Microseconds
+TEST_DURATION = 10.0      # Seconds
+
+
+# ============================================================
+# CAMERA INITIALIZATION
+# ============================================================
+
+def initialize_camera():
+
+    tl_factory = pylon.TlFactory.GetInstance()
+    devices = tl_factory.EnumerateDevices()
+
+    if not devices:
+        raise RuntimeError("No Basler camera found.")
+
+    camera = pylon.InstantCamera(
+        tl_factory.CreateDevice(devices[0])
+    )
+
+    camera.Open()
+
+    print("\n========== CAMERA INFORMATION ==========")
+
+    print("Model:", camera.GetDeviceInfo().GetModelName())
+    print("Serial:", camera.GetDeviceInfo().GetSerialNumber())
+
+    print(
+        "Resolution:",
+        camera.Width.GetValue(),
+        "x",
+        camera.Height.GetValue()
+    )
+
+    # Disable automatic exposure
+    try:
+        camera.ExposureAuto.SetValue("Off")
+    except Exception:
+        pass
+
+    # Disable automatic gain
+    try:
+        camera.GainAuto.SetValue("Off")
+    except Exception:
+        pass
+
+    # Set exposure
+    minimum = camera.ExposureTime.GetMin()
+    maximum = camera.ExposureTime.GetMax()
+
+    exposure = max(
+        minimum,
+        min(EXPOSURE_TIME, maximum)
+    )
+
+    camera.ExposureTime.SetValue(exposure)
+
+    print("Exposure:", camera.ExposureTime.GetValue(), "us")
+
+    # Display camera frame rate information if available
+    try:
+        print(
+            "Configured FPS:",
+            camera.ResultingFrameRate.GetValue()
+        )
+    except Exception:
+        print("Configured FPS: unavailable")
+
+    print("========================================\n")
+
+    return camera
+
+
+# ============================================================
+# FPS TEST
+# ============================================================
+
+def run_fps_test(camera):
+
+    frame_count = 0
+    failed_frames = 0
+
+    timestamps = []
+
+    print("Starting acquisition...")
+    print(f"Test duration: {TEST_DURATION} seconds\n")
+
+    camera.StartGrabbing(pylon.GrabStrategy_OneByOne)
+
+    start_time = time.perf_counter()
+    end_time = start_time + TEST_DURATION
+
+    try:
+
+        while time.perf_counter() < end_time:
+
+            grab_result = camera.RetrieveResult(
+                5000,
+                pylon.TimeoutHandling_ThrowException
+            )
+
+            try:
+
+                if grab_result.GrabSucceeded():
+
+                    timestamps.append(time.perf_counter())
+                    frame_count += 1
+
+                else:
+
+                    failed_frames += 1
+
+            finally:
+
+                grab_result.Release()
+
+    finally:
+
+        camera.StopGrabbing()
+
+    total_time = time.perf_counter() - start_time
+
+    # Calculate FPS
+    fps = frame_count / total_time if total_time > 0 else 0
+
+    # Calculate inter-frame time
+    if len(timestamps) > 1:
+
+        intervals = [
+            timestamps[i] - timestamps[i - 1]
+            for i in range(1, len(timestamps))
+        ]
+
+        average_interval = sum(intervals) / len(intervals)
+        min_interval = min(intervals)
+        max_interval = max(intervals)
+
+    else:
+
+        average_interval = 0
+        min_interval = 0
+        max_interval = 0
+
+    # Camera statistics
+    try:
+        skipped_images = camera.GetStreamGrabberNodeMap().GetNode(
+            "Statistic_Missed_Frame_Count"
+        ).GetValue()
+    except Exception:
+        skipped_images = "Unavailable"
+
+    try:
+        failed_buffer_count = camera.GetStreamGrabberNodeMap().GetNode(
+            "Statistic_Failed_Buffer_Count"
+        ).GetValue()
+    except Exception:
+        failed_buffer_count = "Unavailable"
+
+    # Results
+    print("\n========== FPS TEST RESULTS ==========")
+
+    print(f"Total time:              {total_time:.3f} s")
+    print(f"Frames acquired:         {frame_count}")
+    print(f"Failed frames:           {failed_frames}")
+    print(f"Average FPS:             {fps:.2f}")
+
+    print(
+        f"Average frame interval: {average_interval * 1000:.3f} ms"
+    )
+
+    print(
+        f"Minimum interval:        {min_interval * 1000:.3f} ms"
+    )
+
+    print(
+        f"Maximum interval:        {max_interval * 1000:.3f} ms"
+    )
+
+    print(f"Missed frames (camera):  {skipped_images}")
+    print(f"Failed buffers:          {failed_buffer_count}")
+
+    print("======================================\n")
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+
+    camera = None
+
+    try:
+
+        camera = initialize_camera()
+
+        input("Press ENTER to start the FPS test...")
+
+        run_fps_test(camera)
+
+    except Exception as error:
+
+        print("\nERROR:", error)
+
+    finally:
+
+        if camera is not None:
+
+            if camera.IsGrabbing():
+                camera.StopGrabbing()
+
+            if camera.IsOpen():
+                camera.Close()
+
+        print("Camera closed.")
+
+
+if __name__ == "__main__":
+    main()
