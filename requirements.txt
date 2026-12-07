@@ -1,0 +1,5 @@
+pypylon
+opencv-python
+numpy
+matplotlib
+pandas
